@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>小智AI - 手势交互绘图系统</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #222;
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+        canvas {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1); /* 镜像显示，符合镜子直觉 */
+        }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 24px;
+            background: rgba(0,0,0,0.7);
+            padding: 20px;
+            border-radius: 10px;
+            pointer-events: none;
+            z-index: 100;
+        }
+        /* 这里的Canvas用于UI绘制（文字不镜像），覆盖在底层Canvas上 */
+        #uiCanvas {
+            transform: none; 
+            pointer-events: none; /* UI层不阻挡事件，虽然我们主要靠CV交互 */
+        }
+    </style>
+    <!-- 引入 MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<div id="container">
+    <div id="loading">正在加载 AI 模型，请稍候...<br>请允许摄像头权限</div>
+    <video id="input_video" style="display:none"></video>
+    <canvas id="output_canvas"></canvas>
+    <!-- UI Canvas 单独一层，避免镜像翻转导致文字反向 -->
+    <canvas id="ui_canvas"></canvas>
+</div>
+
+<script>
+    // --- 变量初始化 ---
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const ctx = canvasElement.getContext('2d');
+    const uiCanvas = document.getElementById('ui_canvas');
+    const uiCtx = uiCanvas.getContext('2d');
+    const loadingDiv = document.getElementById('loading');
+
+    // 屏幕尺寸适配
+    function resize() {
+        canvasElement.width = window.innerWidth;
+        canvasElement.height = window.innerHeight;
+        uiCanvas.width = window.innerWidth;
+        uiCanvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // 状态管理
+    const state = {
+        isMenuOpen: false,
+        menuCooldown: 0, // 防止菜单频繁开关
+        mode: 'pen', // 'pen', 'eraser'
+        color: '#00FF00',
+        lineWidth: 5,
+        isDrawing: false,
+        dissolving: false,
+        lastPinchDistance: null,
+        scale: 1,
+        baseScale: 1,
+        pinchStartDist: 0
+    };
+
+    // 存储笔迹 [ {points: [{x,y},...], color, width} ]
+    let strokes = []; 
+    let currentStroke = [];
+
+    // 粒子系统 (用于消散效果)
+    let particles = [];
+
+    // UI 按钮配置
+    const buttons = [
+        { id: 'pen', text: '画笔', x: 100, y: 100, w: 100, h: 60, color: '#DDD' },
+        { id: 'eraser', text: '橡皮', x: 100, y: 180, w: 100, h: 60, color: '#DDD' },
+        { id: 'red', text: '', x: 250, y: 100, w: 50, h: 50, color: '#FF0000', type: 'color' },
+        { id: 'green', text: '', x: 310, y: 100, w: 50, h: 50, color: '#00FF00', type: 'color' },
+        { id: 'blue', text: '', x: 370, y: 100, w: 50, h: 50, color: '#0000FF', type: 'color' },
+        { id: 'small', text: '细', x: 250, y: 180, w: 60, h: 60, color: '#DDD', val: 3 },
+        { id: 'medium', text: '中', x: 320, y: 180, w: 60, h: 60, color: '#DDD', val: 8 },
+        { id: 'large', text: '粗', x: 390, y: 180, w: 60, h: 60, color: '#DDD', val: 15 },
+    ];
+
+    // 进度条交互
+    let hoverButtonId = null;
+    let hoverStartTime = 0;
+    const HOVER_THRESHOLD = 1000; // 悬停1秒触发
+
+    // --- MediaPipe Hands 设置 ---
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+
+    hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    // --- 新的摄像头启动代码 (高兼容性版) ---
+
+    async function startCamera() {
+        // 尝试获取摄像头的配置
+        const constraints = {
+            video: {
+                // 优先尝试前置摄像头
+                facingMode: 'user', 
+                // 不指定具体分辨率，让系统自动匹配最佳分辨率
+                // 这样避免因为不支持 1280x720 而报错
+                width: { ideal: 1280 }, 
+                height: { ideal: 720 }
+            }
+        };
+
+        try {
+            // 尝试请求摄像头
+            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            videoElement.srcObject = stream;
+            
+            // 等待视频加载元数据
+            videoElement.onloadedmetadata = () => {
+                videoElement.play();
+                // 启动检测循环
+                requestAnimationFrame(predictWebcam);
+            };
+        } catch (e) {
+            console.error(e);
+            
+            // 如果第一次失败（可能是 NotFoundError），尝试最简单的请求
+            // 不指定前置/后置，也不指定分辨率，只要是摄像头就行
+            if (e.name === 'NotFoundError' || e.name === 'OverconstrainedError') {
+                console.log("降级重试：请求任意摄像头...");
+                try {
+                    const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    videoElement.srcObject = fallbackStream;
+                    videoElement.onloadedmetadata = () => {
+                        videoElement.play();
+                        requestAnimationFrame(predictWebcam);
+                    };
+                } catch (fallbackErr) {
+                    loadingDiv.innerHTML = `无法打开摄像头: ${fallbackErr.name}<br>请确保使用 HTTPS 或 localhost`;
+                }
+            } else {
+                loadingDiv.innerHTML = `错误: ${e.name}<br>请检查摄像头权限或是否被占用`;
+            }
+        }
+    }
+
+    // 每一帧循环检测
+    async function predictWebcam() {
+        // 确保视频正在播放且有数据
+        if (videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+            await hands.send({image: videoElement});
+        }
+        requestAnimationFrame(predictWebcam);
+    }
+
+    // 启动！
+    startCamera();
+    camera.start();
+
+    // --- 辅助函数 ---
+
+    // 计算两点距离
+    function distance(p1, p2) {
+        return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+    }
+
+    // 坐标转换 (归一化 -> 像素)
+    function toPixel(landmark) {
+        return {
+            x: landmark.x * canvasElement.width,
+            y: landmark.y * canvasElement.height
+        };
+    }
+
+    // 手势检测: 捏合 (食指尖8 与 拇指尖4)
+    function isPinching(landmarks) {
+        const d = distance(landmarks[8], landmarks[4]);
+        return d < 0.05; // 阈值，根据需要调整
+    }
+
+    // 手势检测: 手掌张开 (所有手指伸直)
+    function isOpenPalm(landmarks) {
+        // 简单判断：指尖(8,12,16,20) y坐标 小于 指关节(6,10,14,18) y坐标 (假设手向上)
+        // 更通用的方法是判断指尖到手腕的距离 > 关节到手腕的距离
+        const tips = [8, 12, 16, 20];
+        const pips = [6, 10, 14, 18];
+        let extendedCount = 0;
+        
+        // 拇指单独判断
+        // 拇指指尖到小指指根的距离 vs 拇指关节到小指指根距离
+        if (distance(landmarks[4], landmarks[17]) > distance(landmarks[3], landmarks[17])) extendedCount++;
+
+        for (let i = 0; i < tips.length; i++) {
+            // 简单的距离比较：如果指尖距离手腕(0) 比 关节距离手腕(0) 远，则视为伸直
+            if (distance(landmarks[tips[i]], landmarks[0]) > distance(landmarks[pips[i]], landmarks[0]) * 1.2) {
+                extendedCount++;
+            }
+        }
+        return extendedCount === 5;
+    }
+
+    // 手势检测: 剪刀手/胜利 (食指中指伸开，无名指小指弯曲)
+    function isPeaceSign(landmarks) {
+        const dIndex = distance(landmarks[8], landmarks[0]);
+        const dIndexPip = distance(landmarks[6], landmarks[0]);
+        const dMiddle = distance(landmarks[12], landmarks[0]);
+        const dMiddlePip = distance(landmarks[10], landmarks[0]);
+        const dRing = distance(landmarks[16], landmarks[0]);
+        const dRingPip = distance(landmarks[14], landmarks[0]);
+        
+        const indexOpen = dIndex > dIndexPip * 1.2;
+        const middleOpen = dMiddle > dMiddlePip * 1.2;
+        const ringClosed = dRing < dRingPip * 1.2;
+        
+        // 还要保证食指和中指是分开的
+        const fingersApart = distance(landmarks[8], landmarks[12]) > 0.05;
+
+        return indexOpen && middleOpen && ringClosed && fingersApart;
+    }
+
+    // --- 主循环 ---
+
+    function onResults(results) {
+        loadingDiv.style.display = 'none';
+
+        // 1. 清空画布
+        ctx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+        uiCtx.clearRect(0, 0, uiCanvas.width, uiCanvas.height);
+
+        // 2. 绘制视频背景 (镜像处理)
+        ctx.save();
+        ctx.scale(-1, 1);
+        ctx.translate(-canvasElement.width, 0);
+        ctx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+        ctx.restore();
+
+        // 3. 处理消散粒子动画
+        if (state.dissolving) {
+            updateParticles();
+            drawParticles(ctx);
+            // 如果粒子都消失了，停止消散模式
+            if (particles.length === 0) {
+                state.dissolving = false;
+            }
+            // 消散模式下不进行其他交互
+            return;
+        }
+
+        // 4. 绘制已有的笔迹
+        drawStrokes(ctx);
+
+        if (state.menuCooldown > 0) state.menuCooldown--;
+
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            
+            // 获取第一只手的信息
+            const landmarks1 = results.multiHandLandmarks[0];
+            const handedness1 = results.multiHandedness[0].label; // Left or Right
+
+            // 双手检测 (用于缩放)
+            if (results.multiHandLandmarks.length === 2) {
+                const landmarks2 = results.multiHandLandmarks[1];
+                
+                // 获取两只手食指指尖
+                const p1 = toPixel(landmarks1[8]);
+                const p2 = toPixel(landmarks2[8]);
+                
+                // 计算距离
+                const dist = distance(p1, p2);
+
+                if (state.lastPinchDistance) {
+                    // 简单的平滑缩放
+                    const delta = dist - state.lastPinchDistance;
+                    state.scale += delta * 0.005; 
+                    if (state.scale < 0.1) state.scale = 0.1;
+                    if (state.scale > 5) state.scale = 5;
+                }
+                state.lastPinchDistance = dist;
+                
+                // 双手操作时不进行书写或UI交互
+                drawCursor(uiCtx, p1.x, p1.y, 'rgba(255,255,255,0.5)'); // UI层不用镜像，但坐标需要修正
+                drawCursor(uiCtx, p2.x, p2.y, 'rgba(255,255,255,0.5)');
+                
+                // 为了视觉反馈，连接两指
+                uiCtx.beginPath();
+                // 修正X坐标用于UI层绘制 (因为UI层没有scale(-1))
+                // 视频层是镜像的，MediaPipe返回的坐标对应视频层。
+                // 如果 Canvas scaleX(-1)，可以直接画。
+                // 但 UI Canvas 没有 scaleX(-1)。
+                // 所以 UI 绘制 x 应该是: width - x
+                const uiP1 = {x: uiCanvas.width - p1.x, y: p1.y};
+                const uiP2 = {x: uiCanvas.width - p2.x, y: p2.y};
+                
+                uiCtx.moveTo(uiP1.x, uiP1.y);
+                uiCtx.lineTo(uiP2.x, uiP2.y);
+                uiCtx.strokeStyle = 'white';
+                uiCtx.stroke();
+                
+                return; // 结束本帧逻辑
+            } else {
+                state.lastPinchDistance = null;
+            }
+
+            // 单手逻辑
+            
+            // --- 全局手势：消散 (剪刀手) ---
+            if (isPeaceSign(landmarks1) && !state.isMenuOpen) {
+                // 触发消散
+                createParticlesFromStrokes();
+                strokes = []; // 清空笔迹
+                state.dissolving = true;
+                return;
+            }
+
+            // --- 全局手势：菜单开关 (手掌张开) ---
+            if (isOpenPalm(landmarks1)) {
+                if (state.menuCooldown === 0) {
+                    state.isMenuOpen = !state.isMenuOpen;
+                    state.menuCooldown = 30; // 冷却帧数
+                    state.isDrawing = false;
+                    currentStroke = [];
+                }
+            }
+
+            const indexTip = toPixel(landmarks1[8]);
+            // 修正 UI 层的 X 坐标 (因为 UI canvas 没有镜像)
+            const uiX = uiCanvas.width - indexTip.x;
+            const uiY = indexTip.y;
+
+            // --- UI 模式 ---
+            if (state.isMenuOpen) {
+                drawUI(uiCtx);
+                drawCursor(uiCtx, uiX, uiY, state.color);
+                checkUICollision(uiX, uiY);
+            } 
+            // --- 绘图模式 ---
+            else {
+                // 判断捏合
+                if (isPinching(landmarks1)) {
+                    if (!state.isDrawing) {
+                        state.isDrawing = true;
+                        currentStroke = {
+                            points: [],
+                            color: state.mode === 'eraser' ? 'eraser' : state.color,
+                            size: state.lineWidth,
+                            isEraser: state.mode === 'eraser'
+                        };
+                        strokes.push(currentStroke);
+                    }
+                    
+                    // 记录点 (需要反归一化缩放，以便画布缩放时不影响数据存储)
+                    // 实际上我们存储原始屏幕坐标，绘制时应用 transform
+                    // 但为了橡皮擦逻辑简单，我们存相对坐标? 
+                    // 简化版：存储原始像素坐标，绘制时 scale。
+                    
+                    // 注意：这里存的是基于 Canvas 镜像后的坐标逻辑，还是原始逻辑？
+                    // 为了简单，我们存 MediaPipe 原始坐标转换为的像素值。
+                    // 绘制的时候，Canvas 有 scale(-1, 1)，所以直接画 p.x, p.y 是对的。
+                    currentStroke.points.push({x: indexTip.x, y: indexTip.y});
+
+                    // 如果是橡皮擦，进行碰撞检测删除
+                    if (state.mode === 'eraser') {
+                        // 橡皮擦逻辑：并不真的画线，而是删除附近的点
+                        // 移除 currentStroke 防止它被画出来
+                        strokes.pop(); 
+                        state.isDrawing = false; // 橡皮擦不连续记录轨迹
+                        eraseStrokes(indexTip.x, indexTip.y, state.lineWidth * 5);
+                        
+                        // 绘制橡皮擦指示器
+                        ctx.beginPath();
+                        ctx.arc(indexTip.x, indexTip.y, state.lineWidth * 5, 0, Math.PI*2);
+                        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+                        ctx.fill();
+                    }
+
+                } else {
+                    state.isDrawing = false;
+                    currentStroke = [];
+                }
+
+                // 绘制指尖光标
+                if (state.mode !== 'eraser') {
+                   ctx.beginPath();
+                   ctx.arc(indexTip.x, indexTip.y, 5, 0, 2*Math.PI);
+                   ctx.fillStyle = state.color;
+                   ctx.fill();
+                }
+            }
+        }
+    }
+
+    // --- 绘图逻辑 ---
+
+    function drawStrokes(context) {
+        context.save();
+        // 应用中心缩放
+        context.translate(canvasElement.width/2, canvasElement.height/2);
+        context.scale(state.scale, state.scale);
+        context.translate(-canvasElement.width/2, -canvasElement.height/2);
+
+        strokes.forEach(stroke => {
+            if (stroke.points.length < 2) return;
+            
+            context.beginPath();
+            context.moveTo(stroke.points[0].x, stroke.points[0].y);
+            
+            // 二次贝塞尔曲线平滑
+            for (let i = 1; i < stroke.points.length - 2; i++) {
+                const c = (stroke.points[i].x + stroke.points[i+1].x) / 2;
+                const d = (stroke.points[i].y + stroke.points[i+1].y) / 2;
+                context.quadraticCurveTo(stroke.points[i].x, stroke.points[i].y, c, d);
+            }
+            // 处理最后两个点
+            if (stroke.points.length > 2) {
+                 context.quadraticCurveTo(
+                    stroke.points[stroke.points.length-2].x,
+                    stroke.points[stroke.points.length-2].y,
+                    stroke.points[stroke.points.length-1].x,
+                    stroke.points[stroke.points.length-1].y
+                );
+            }
+
+            context.lineCap = 'round';
+            context.lineJoin = 'round';
+            context.lineWidth = stroke.size;
+            
+            if (stroke.isEraser) {
+                // 真正的橡皮擦模式 (destination-out) 在这里比较难混合，
+                // 因为我们背景是视频。所以上面的逻辑其实是“删除数据”。
+                // 如果有残留的 Eraser stroke 数据，我们画成透明或忽略。
+                context.strokeStyle = 'rgba(0,0,0,0)'; 
+            } else {
+                context.strokeStyle = stroke.color;
+                context.stroke();
+            }
+        });
+        context.restore();
+    }
+
+    function eraseStrokes(x, y, radius) {
+        // 简单暴力的橡皮擦：遍历所有点，删除范围内的
+        // 考虑到缩放，需要反算 x, y (或者不做，假设缩放时橡皮擦也变大)
+        // 这里简化：假设橡皮擦是在“世界坐标”下运作，也就是未缩放的坐标系
+        // 但鼠标(手指)是屏幕坐标。
+        // 为了准确，我们需要把手指坐标转换到缩放后的坐标系，或者把点转换出来。
+        
+        // 简单做法：直接遍历，视觉上可能有点偏差如果 scale != 1
+        // 修正逻辑：将手指坐标逆变换
+        const cx = canvasElement.width/2;
+        const cy = canvasElement.height/2;
+        const worldX = (x - cx) / state.scale + cx;
+        const worldY = (y - cy) / state.scale + cy;
+        const r = radius / state.scale;
+
+        for (let i = strokes.length - 1; i >= 0; i--) {
+            let s = strokes[i];
+            // 过滤点
+            s.points = s.points.filter(p => {
+                const d = Math.sqrt((p.x - worldX)**2 + (p.y - worldY)**2);
+                return d > r;
+            });
+            // 如果笔迹点太少，直接删除整条线
+            if (s.points.length < 2) {
+                strokes.splice(i, 1);
+            }
+        }
+    }
+
+    // --- UI 逻辑 ---
+
+    function drawUI(ctx) {
+        // 绘制半透明背景面板
+        const panelX = 50;
+        const panelY = 50;
+        const panelW = 450;
+        const panelH = 250;
+        
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.roundRect(panelX, panelY, panelW, panelH, 20);
+        ctx.fill();
+        ctx.strokeStyle = 'white';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.font = '20px Arial';
+        ctx.fillStyle = 'white';
+        ctx.fillText("食指悬停选择", panelX + 20, panelY + 30);
+
+        buttons.forEach(btn => {
+            // 绘制按钮背景
+            ctx.fillStyle = btn.color;
+            if (btn.id === hoverButtonId) {
+                // 悬停动画效果
+                const progress = (Date.now() - hoverStartTime) / HOVER_THRESHOLD;
+                ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, progress)})`; // 变白
+                
+                // 绘制进度圈
+                ctx.beginPath();
+                ctx.strokeStyle = '#0F0';
+                ctx.lineWidth = 3;
+                ctx.rect(btn.x, btn.y, btn.w * Math.min(1, progress), btn.h); // 简易进度条
+                ctx.stroke();
+            }
+            
+            // 选中状态高亮
+            let isSelected = false;
+            if (btn.type === 'color' && state.color === btn.color && state.mode === 'pen') isSelected = true;
+            if (btn.id === 'pen' && state.mode === 'pen') isSelected = true;
+            if (btn.id === 'eraser' && state.mode === 'eraser') isSelected = true;
+            if (['small','medium','large'].includes(btn.id) && state.lineWidth === btn.val) isSelected = true;
+
+            if (isSelected) {
+                ctx.strokeStyle = 'yellow';
+                ctx.lineWidth = 4;
+                ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
+            }
+
+            ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+
+            // 绘制文字
+            if (btn.text) {
+                ctx.fillStyle = 'black';
+                ctx.font = '16px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(btn.text, btn.x + btn.w/2, btn.y + btn.h/2);
+            }
+        });
+    }
+
+    function checkUICollision(x, y) {
+        let hit = false;
+        buttons.forEach(btn => {
+            if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+                hit = true;
+                if (hoverButtonId !== btn.id) {
+                    hoverButtonId = btn.id;
+                    hoverStartTime = Date.now();
+                } else {
+                    // 检查是否达到触发阈值
+                    if (Date.now() - hoverStartTime > HOVER_THRESHOLD) {
+                        triggerButton(btn);
+                        hoverButtonId = null; // 重置防止连击
+                        hoverStartTime = 0;
+                    }
+                }
+            }
+        });
+
+        if (!hit) {
+            hoverButtonId = null;
+            hoverStartTime = 0;
+        }
+    }
+
+    function triggerButton(btn) {
+        if (btn.type === 'color') {
+            state.color = btn.color;
+            state.mode = 'pen';
+        } else if (btn.id === 'pen') {
+            state.mode = 'pen';
+        } else if (btn.id === 'eraser') {
+            state.mode = 'eraser';
+        } else if (btn.val) {
+            state.lineWidth = btn.val;
+        }
+    }
+
+    function drawCursor(ctx, x, y, color) {
+        ctx.beginPath();
+        ctx.arc(x, y, 8, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = 'white';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    }
+
+    // --- 粒子特效 (消散) ---
+
+    function createParticlesFromStrokes() {
+        particles = [];
+        strokes.forEach(stroke => {
+            // 为每条线的一些点创建粒子
+            for (let i = 0; i < stroke.points.length; i += 2) { // 采样
+                const p = stroke.points[i];
+                // 应用当前的缩放变换
+                const cx = canvasElement.width/2;
+                const cy = canvasElement.height/2;
+                const x = (p.x - cx) * state.scale + cx;
+                const y = (p.y - cy) * state.scale + cy;
+
+                particles.push({
+                    x: x,
+                    y: y,
+                    vx: (Math.random() - 0.5) * 2,
+                    vy: Math.random() * 2 + 1, // 向下落
+                    life: 1.0,
+                    color: stroke.color,
+                    size: stroke.size * state.scale
+                });
+            }
+        });
+    }
+
+    function updateParticles() {
+        for (let i = particles.length - 1; i >= 0; i--) {
+            let p = particles[i];
+            p.x += p.vx + Math.sin(p.y * 0.05); // 飘落摆动
+            p.y += p.vy;
+            p.life -= 0.01;
+            p.size *= 0.99;
+            
+            if (p.life <= 0 || p.size < 0.1) {
+                particles.splice(i, 1);
+            }
+        }
+    }
+
+    function drawParticles(ctx) {
+        particles.forEach(p => {
+            ctx.globalAlpha = p.life;
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+            ctx.fill();
+        });
+        ctx.globalAlpha = 1.0;
+    }
+
+    // 针对 roundRect 的 Polyfill (旧浏览器兼容)
+    if (!CanvasRenderingContext2D.prototype.roundRect) {
+        CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+            if (w < 2 * r) r = w / 2;
+            if (h < 2 * r) r = h / 2;
+            this.beginPath();
+            this.moveTo(x + r, y);
+            this.arcTo(x + w, y, x + w, y + h, r);
+            this.arcTo(x + w, y + h, x, y + h, r);
+            this.arcTo(x, y + h, x, y, r);
+            this.arcTo(x, y, x + w, y, r);
+            this.closePath();
+            return this;
+        }
+    }
+
+</script>
+</body>
+</html>
